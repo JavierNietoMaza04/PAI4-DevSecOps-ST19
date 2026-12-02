@@ -96,7 +96,105 @@ jobs:
           name: dast-reports
           path: zap-report.xml
 
-  # --- AQUÍ AÑADIRÁ EL INTEGRANTE 3 EL JOB defectdojo-upload (if: always()) ---
+  # Etapa transversal: gestión centralizada de vulnerabilidades en DefectDojo.
+  # Se ejecuta siempre (if: always()), también cuando el Quality Gate B (ZAP) bloquea.
+  defectdojo-upload:
+    name: Gestión de vulnerabilidades - DefectDojo
+    needs: [build-and-static, dast-staging]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar informes estáticos (SAST, SCA, IaC)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: static-reports
+          path: reports
+
+      - name: Descargar informe DAST (ZAP)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: dast-reports
+          path: reports
+
+      - name: Listar informes disponibles
+        run: ls -la reports || true
+
+      - name: Enviar informes a la API de DefectDojo
+        env:
+          DD_URL: ${{ secrets.DD_URL }}
+          DD_API_KEY: ${{ secrets.DD_API_KEY }}
+          PRODUCT_TYPE: "Security Team"
+          PRODUCT: "OWASP Juice Shop"
+          ENGAGEMENT: "PAI4 - Pipeline DevSecOps"
+          # Datos de GitHub pasados como variables de entorno (evita inyección de comandos)
+          BUILD_ID: ${{ github.run_number }}
+          COMMIT_SHA: ${{ github.sha }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          if [ -z "$DD_URL" ] || [ -z "$DD_API_KEY" ]; then
+            echo "::error::Faltan los secretos DD_URL o DD_API_KEY"
+            exit 1
+          fi
+
+          FALLOS=0
+
+          # upload <fichero> <scan_type de DefectDojo> <nombre del test>
+          upload() {
+            fichero="$1"; scan_type="$2"; test_title="$3"
+
+            if [ ! -f "$fichero" ]; then
+              echo "::warning::No existe $fichero, se omite"
+              return 0
+            fi
+
+            echo "Enviando $fichero como '$scan_type'..."
+            rm -f respuesta.json
+            codigo=$(curl -sS --max-time 600 -o respuesta.json -w '%{http_code}' \
+              -X POST "${DD_URL%/}/api/v2/reimport-scan/" \
+              -H "Authorization: Token $DD_API_KEY" \
+              -F "file=@$fichero" \
+              --form-string "scan_type=$scan_type" \
+              --form-string "test_title=$test_title" \
+              --form-string "product_type_name=$PRODUCT_TYPE" \
+              --form-string "product_name=$PRODUCT" \
+              --form-string "engagement_name=$ENGAGEMENT" \
+              --form-string "auto_create_context=true" \
+              --form-string "close_old_findings=true" \
+              --form-string "deduplication_on_engagement=true" \
+              --form-string "minimum_severity=Info" \
+              --form-string "active=true" \
+              --form-string "verified=false" \
+              --form-string "scan_date=$(date +%F)" \
+              --form-string "build_id=$BUILD_ID" \
+              --form-string "commit_hash=$COMMIT_SHA" \
+              --form-string "branch_tag=$BRANCH" \
+              --form-string "source_code_management_uri=$REPO_URL") || true
+
+            if [ "$codigo" -ge 200 ] && [ "$codigo" -lt 300 ]; then
+              echo "OK ($codigo): $test_title"
+            elif [ "$codigo" = "524" ]; then
+              echo "::warning::$test_title: tiempo de espera agotado en el túnel (HTTP 524). DefectDojo puede seguir procesándolo; comprobarlo en la web."
+            else
+              echo "::error::Fallo al enviar $fichero (HTTP $codigo)"
+              cat respuesta.json 2>/dev/null || true; echo
+              FALLOS=$((FALLOS+1))
+            fi
+          }
+
+          upload reports/semgrep.json                    "Semgrep JSON Report"   "SAST - Semgrep"
+          upload reports/dependency-check-report.xml     "Dependency Check Scan" "SCA - OWASP Dependency-Check"
+          upload reports/trivy-iac.json                  "Trivy Scan"            "IaC - Trivy"
+          upload reports/zap-report.xml                  "ZAP Scan"              "DAST - OWASP ZAP"
+
+          rm -f respuesta.json
+          if [ "$FALLOS" -gt 0 ]; then
+            echo "::error::$FALLOS informe(s) no se pudieron enviar a DefectDojo"
+            exit 1
+          fi
+          echo "Envío a DefectDojo finalizado"
 
   deploy-production:
     name: Etapa 3 - Producción / Despliegue
